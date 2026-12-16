@@ -144,6 +144,39 @@ Uint32 X11_GetPixelFormatFromVisualInfo(Display *display, XVisualInfo *vinfo)
     return SDL_PIXELFORMAT_UNKNOWN;
 }
 
+static int GetXftDPI(Display *dpy)
+{
+    char *xdefault_resource;
+    int xft_dpi, err;
+
+    xdefault_resource = X11_XGetDefault(dpy, "Xft", "dpi");
+
+    if (xdefault_resource == NULL) {
+        return 0;
+    }
+
+    /*
+     * It's possible for SDL_atoi to call SDL_strtol, if it fails due to a
+     * overflow or an underflow, it will return LONG_MAX or LONG_MIN and set
+     * errno to ERANGE. So we need to check for this so we dont get crazy dpi
+     * values
+     */
+    errno = 0;
+    xft_dpi = SDL_atoi(xdefault_resource);
+    err = errno;
+
+    return err == ERANGE ? 0 : xft_dpi;
+}
+
+/* YoYo: the DPI to report for a display, standing for the desktop's UI scaling (96 = 100%), as Windows and macOS
+   report it. That's Xft.dpi, which the desktop environment sets for X11 clients and GTK and Qt follow; without it,
+   96, as GTK and Qt assume. Not the panel's physical DPI, which made a 16" 1920x1200 laptop at 100% report 143. */
+static float GetDesktopDPI(Display *dpy)
+{
+    int xft_dpi = GetXftDPI(dpy);
+    return xft_dpi > 0 ? (float)xft_dpi : 96.0f;
+}
+
 #if SDL_VIDEO_DRIVER_X11_XRANDR
 static SDL_bool CheckXRandR(Display *display, int *major, int *minor)
 {
@@ -367,8 +400,8 @@ static int X11_AddXRandRDisplay(_THIS, Display *dpy, int screen, RROutput output
     displaydata->screen = screen;
     displaydata->visual = vinfo.visual;
     displaydata->depth = vinfo.depth;
-    displaydata->hdpi = display_mm_width ? (((float)mode.w) * 25.4f / display_mm_width) : 0.0f;
-    displaydata->vdpi = display_mm_height ? (((float)mode.h) * 25.4f / display_mm_height) : 0.0f;
+    displaydata->hdpi = GetDesktopDPI(dpy);
+    displaydata->vdpi = displaydata->hdpi;
     displaydata->ddpi = SDL_ComputeDiagonalDPI(mode.w, mode.h, ((float)display_mm_width) / 25.4f, ((float)display_mm_height) / 25.4f);
     displaydata->scanline_pad = scanline_pad;
     displaydata->x = display_x;
@@ -518,29 +551,6 @@ static int X11_InitModes_XRandR(_THIS)
 }
 #endif /* SDL_VIDEO_DRIVER_X11_XRANDR */
 
-static int GetXftDPI(Display *dpy)
-{
-    char *xdefault_resource;
-    int xft_dpi, err;
-
-    xdefault_resource = X11_XGetDefault(dpy, "Xft", "dpi");
-
-    if (xdefault_resource == NULL) {
-        return 0;
-    }
-
-    /*
-     * It's possible for SDL_atoi to call SDL_strtol, if it fails due to a
-     * overflow or an underflow, it will return LONG_MAX or LONG_MIN and set
-     * errno to ERANGE. So we need to check for this so we dont get crazy dpi
-     * values
-     */
-    xft_dpi = SDL_atoi(xdefault_resource);
-    err = errno;
-
-    return err == ERANGE ? 0 : xft_dpi;
-}
-
 /* This is used if there's no better functionality--like XRandR--to use.
    It won't attempt to supply different display modes at all, but it can
    enumerate the current displays and their current sizes. */
@@ -551,7 +561,7 @@ static int X11_InitModes_StdXlib(_THIS)
     Display *dpy = data->display;
     const int default_screen = DefaultScreen(dpy);
     Screen *screen = ScreenOfDisplay(dpy, default_screen);
-    int display_mm_width, display_mm_height, xft_dpi, scanline_pad, n, i;
+    int display_mm_width, display_mm_height, scanline_pad, n, i;
     SDL_DisplayModeData *modedata;
     SDL_DisplayData *displaydata;
     SDL_DisplayMode mode;
@@ -595,15 +605,9 @@ static int X11_InitModes_StdXlib(_THIS)
     displaydata->screen = default_screen;
     displaydata->visual = vinfo.visual;
     displaydata->depth = vinfo.depth;
-    displaydata->hdpi = display_mm_width ? (((float)mode.w) * 25.4f / display_mm_width) : 0.0f;
-    displaydata->vdpi = display_mm_height ? (((float)mode.h) * 25.4f / display_mm_height) : 0.0f;
+    displaydata->hdpi = GetDesktopDPI(dpy);
+    displaydata->vdpi = displaydata->hdpi;
     displaydata->ddpi = SDL_ComputeDiagonalDPI(mode.w, mode.h, ((float)display_mm_width) / 25.4f, ((float)display_mm_height) / 25.4f);
-
-    xft_dpi = GetXftDPI(dpy);
-    if (xft_dpi > 0) {
-        displaydata->hdpi = (float)xft_dpi;
-        displaydata->vdpi = (float)xft_dpi;
-    }
 
     scanline_pad = SDL_BYTESPERPIXEL(pixelformat) * 8;
     pixmapformats = X11_XListPixmapFormats(dpy, &n);
@@ -851,7 +855,9 @@ int X11_GetDisplayDPI(_THIS, SDL_VideoDisplay *sdl_display, float *ddpi, float *
         *vdpi = data->vdpi;
     }
 
-    return data->ddpi != 0.0f ? 0 : SDL_SetError("Couldn't get DPI");
+    /* YoYo: hdpi and vdpi are always known now (GetDesktopDPI); ddpi stays physical, so it's 0 when the display
+       reports no size (common in VMs), which mustn't make the caller ignore the scaling */
+    return data->hdpi != 0.0f ? 0 : SDL_SetError("Couldn't get DPI");
 }
 
 int X11_GetDisplayUsableBounds(_THIS, SDL_VideoDisplay *sdl_display, SDL_Rect *rect)
